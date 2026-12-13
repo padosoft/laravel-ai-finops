@@ -3,7 +3,19 @@
 All notable changes to `padosoft/laravel-ai-finops` are documented here. Earlier releases are described
 in the [GitHub releases](https://github.com/padosoft/laravel-ai-finops/releases).
 
-## 2.0.0 — unreleased
+## 2.0.1 — unreleased
+
+### Fixed
+- **Streamed calls are checked before the provider.** laravel/ai dispatches `StreamingAgent` (a subclass of
+  `PromptingAgent`) for streams, and Laravel's dispatcher delivers an event only to listeners of its exact
+  class or of an interface, never of a parent class: budgets and kill switches never stopped a stream. The
+  pre-flight check is now registered on `StreamingAgent` too.
+- **Streamed runs release their run-events accumulator.** The run observer listened to `AgentPrompted` only;
+  it now also listens to `AgentStreamed`.
+- Every hook on a laravel/ai event goes through `LaravelAiFinOpsServiceProvider::eventFamily()`, which adds the
+  known subclasses; a test fails if a laravel/ai event that extends a hooked one is left without listeners.
+
+## 2.0.0
 
 Breaking release: see [UPGRADE.md](UPGRADE.md).
 
