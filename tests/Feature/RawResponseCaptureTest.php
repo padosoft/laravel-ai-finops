@@ -30,8 +30,6 @@ class RawResponseCaptureTest extends TestCase
     public function test_middleware_captures_openrouter_cost_and_keeps_body_readable(): void
     {
         $cap = new RawResponseCapture;
-        $mw = HttpUsageCaptureMiddleware::make($cap);
-
         $json = json_encode([
             'id' => 'gen-123',
             'usage' => [
@@ -43,7 +41,7 @@ class RawResponseCaptureTest extends TestCase
         ]);
         $response = new Response(200, ['Content-Type' => 'application/json'], $json);
 
-        $returned = $mw($response);
+        $returned = HttpUsageCaptureMiddleware::capture($response, $cap);
 
         // Body still fully readable downstream.
         $this->assertStringContainsString('gen-123', (string) $returned->getBody());
@@ -56,11 +54,9 @@ class RawResponseCaptureTest extends TestCase
     public function test_middleware_ignores_responses_without_cost(): void
     {
         $cap = new RawResponseCapture;
-        $mw = HttpUsageCaptureMiddleware::make($cap);
-
         // OpenAI-shaped usage (tokens only, no cost) → no capture.
-        $response = new Response(200, [], json_encode(['usage' => ['prompt_tokens' => 100, 'completion_tokens' => 50]]));
-        $mw($response);
+        $response = new Response(200, ['Content-Type' => 'application/json'], json_encode(['usage' => ['prompt_tokens' => 100, 'completion_tokens' => 50]]));
+        HttpUsageCaptureMiddleware::capture($response, $cap);
 
         $this->assertTrue($cap->isEmpty());
     }

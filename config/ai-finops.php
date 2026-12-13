@@ -37,14 +37,36 @@ return [
     ],
 
     /*
+    | The user a call is made for (2.0) — recorded on the ledger and matched by
+    | user-scoped budgets, both when metering and in the pre-flight check. A
+    | TraceContext `user_id` always wins; otherwise `resolver`
+    | (callable|class-string), otherwise the authenticated user's id.
+    */
+    'users' => [
+        'resolver' => null,
+        'from_auth' => env('AI_FINOPS_USER_FROM_AUTH', true),
+    ],
+
+    /*
     |--------------------------------------------------------------------------
     | Currency
     |--------------------------------------------------------------------------
     */
+    /*
+    | `base` is the currency the ledger and budgets are kept in (USD or EUR, or any
+    | ISO code). No FX service is required: manual prices entered in the base
+    | currency are recorded as-is, and feed prices (LiteLLM/OpenRouter are USD) are
+    | converted with the static `rates` map — "1 unit of X = n units of base" — or
+    | the optional `fx_provider`. When no rate is known a cost keeps its own
+    | currency instead of being relabelled 1:1.
+    */
     'currency' => [
         'base' => env('AI_FINOPS_CURRENCY', 'USD'),
         'display' => env('AI_FINOPS_DISPLAY_CURRENCY', 'EUR'),
-        'fx_provider' => null, // callable|class-string returning rate(base,quote): float
+        'rates' => [
+            // e.g. with base EUR: 'USD' => (float) env('AI_FINOPS_USD_RATE', 0.92),
+        ],
+        'fx_provider' => null, // callable|class-string returning rate(from, to): float
     ],
 
     /*
@@ -85,7 +107,19 @@ return [
             'use_endpoints' => false, // Phase 2: per-provider endpoint prices (3–10× spread)
         ],
 
+        // Feeds are downloaded ONLY by `ai-finops:sync-prices`, never inside a
+        // request; with `schedule` on, the package schedules it on `sync_cron`.
         'sync_cron' => env('AI_FINOPS_PRICING_SYNC_CRON', '0 4 * * *'),
+        'schedule' => env('AI_FINOPS_PRICING_SCHEDULE', true),
+
+        // Cache store holding the downloaded feeds. Use a store SHARED by the whole
+        // platform (not a tenant-prefixed one), e.g. a dedicated Redis store.
+        // null = the default cache store.
+        'cache_store' => env('AI_FINOPS_PRICING_CACHE_STORE'),
+
+        // Seconds a process keeps a resolved price before re-reading the cache, so
+        // long-lived workers pick up a new sync / manual price without a restart.
+        'memo_ttl' => env('AI_FINOPS_PRICING_MEMO_TTL', 60),
 
         // Which source is authoritative per provider (the "who bills you" rule).
         // Unmapped providers fall through to freshest-sync / default_winner.
@@ -102,19 +136,19 @@ return [
         ],
 
         // Recover the provider's ACTUAL billed cost that laravel/ai drops during
-        // normalization (it keeps tokens only). When enabled, a global Http response
-        // middleware captures usage.cost from responses whose body matches the
-        // OpenRouter shape (usage.cost present) — Laravel's Http middleware does not
-        // expose the request URL, so body-shape matching is used instead of host
-        // filtering. The `hosts` key is reserved for documentation / future use when
-        // Laravel adds request context to response middleware.
+        // normalization (it keeps tokens only). When enabled, a global Http handler
+        // middleware reads usage.cost ONLY from responses of requests to `hosts`
+        // (exact host or subdomain), never from streamed responses, and only from
+        // JSON bodies. Every other HTTP call of the app is left untouched.
         'actual_cost' => [
             'enabled' => env('AI_FINOPS_ACTUAL_COST', false),
-            'hosts' => ['openrouter.ai'], // informational — body-shape matching is active
+            'hosts' => ['openrouter.ai'],
             'store_raw' => false, // also stash the captured usage/cost block in metadata
             'openrouter' => [
                 'generation_lookup' => false,   // confirm via GET /generation?id= (+1 HTTP)
-                'credit_to_currency' => 1.0,    // OpenRouter credits → base currency
+                // null (default): credits are USD and converted via currency.rates.
+                // A number: amount × factor, labelled in the base currency (1.x).
+                'credit_to_currency' => null,
             ],
         ],
 
@@ -172,7 +206,48 @@ return [
         'error_message_limit' => env('AI_FINOPS_RUN_EVENT_ERROR_LIMIT', 500),
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Ledger writes (2.0)
+    |--------------------------------------------------------------------------
+    | `sync` writes the row during the call. `terminating` writes it after the
+    | HTTP response is sent (synchronously outside HTTP: queue, console, Octane).
+    | `queue` dispatches a RecordUsageJob (retried; a failed dispatch writes
+    | directly). No mode drops rows: every fallback is a direct write and a write
+    | that keeps failing is logged in full. Budget counters are always updated
+    | synchronously, and the pre-flight check always runs synchronously.
+    */
+    'recording' => [
+        'mode' => env('AI_FINOPS_RECORDING_MODE', 'sync'), // sync|terminating|queue
+        'queue' => [
+            'connection' => env('AI_FINOPS_RECORDING_QUEUE_CONNECTION'),
+            'queue' => env('AI_FINOPS_RECORDING_QUEUE'),
+        ],
+    ],
+
+    /*
+    | Budget spend source (2.0). `counters` reads the atomic per-period spend
+    | counters (one row per scope+period, incremented when a call is metered);
+    | `ledger` is the 1.x SUM over the ledger. Rolling periods always use the
+    | ledger.
+    */
+    'budgets' => [
+        'spend_source' => env('AI_FINOPS_BUDGET_SPEND_SOURCE', 'counters'),
+    ],
+
+    /*
+    | Swallowed hook errors (2.0): logged as `ai-finops.<stage>.failed` on this
+    | channel (null = default) and counted in `metrics_store` (null = the pricing
+    | cache store, else default). Listen to Events\MeteringFailed for your metrics.
+    */
+    'observability' => [
+        'log_channel' => env('AI_FINOPS_LOG_CHANNEL'),
+        'metrics_store' => env('AI_FINOPS_METRICS_STORE'),
+    ],
+
     'storage' => [
+        // Multi-tenant apps with one database per customer: point this at the
+        // PLATFORM connection; `tenant_id` then carries the customer key.
         'connection' => env('AI_FINOPS_DB_CONNECTION', null),
         'table_prefix' => 'ai_finops_',
         'retention_days' => env('AI_FINOPS_RETENTION_DAYS', 730),
@@ -191,7 +266,10 @@ return [
     | `/admin/ai-finops/*`.
     */
     'routes' => [
-        'enabled' => true,
+        'enabled' => env('AI_FINOPS_ROUTES', true),
+        // 2.0: restrict every package route to one host (e.g. the platform console
+        // domain). null = all domains (1.x behaviour).
+        'domain' => env('AI_FINOPS_ROUTES_DOMAIN'),
         'prefix' => 'api/ai-finops',
         'middleware' => ['api'],
         'auth_middleware' => ['auth'],

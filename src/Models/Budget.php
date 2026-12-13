@@ -8,6 +8,7 @@ use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Padosoft\LaravelAiFinOps\Budgets\SpendCounters;
 use Padosoft\LaravelAiFinOps\Data\BudgetStatus;
 use Padosoft\LaravelAiFinOps\Enums\BudgetPeriod;
 use Padosoft\LaravelAiFinOps\Enums\BudgetScope;
@@ -39,6 +40,17 @@ class Budget extends Model
         'hard' => 'bool',
         'enabled' => 'bool',
     ];
+
+    protected static function booted(): void
+    {
+        // A counter is only kept current while some enabled budget covers its scope.
+        // On (re)activation or a scope/period change, reseed it from the ledger.
+        static::saved(function (self $budget): void {
+            if ($budget->enabled && ($budget->wasRecentlyCreated || $budget->wasChanged(['enabled', 'scope_type', 'scope_id', 'period', 'rolling_days']))) {
+                app(SpendCounters::class)->forget($budget);
+            }
+        });
+    }
 
     public function getTable(): string
     {
@@ -77,8 +89,18 @@ class Budget extends Model
             ->toDateTimeString();
     }
 
-    /** Spend in the current period for this budget's scope. */
+    /**
+     * Spend in the current period for this budget's scope. 2.0: read from the
+     * atomic spend counters ({@see SpendCounters}); `budgets.spend_source=ledger`
+     * (or a rolling period) falls back to {@see ledgerSpend()}.
+     */
     public function spend(?DateTimeInterface $now = null): float
+    {
+        return app(SpendCounters::class)->spend($this, $now);
+    }
+
+    /** Spend summed from the ledger (1.x behaviour; also seeds the counters). */
+    public function ledgerSpend(?DateTimeInterface $now = null): float
     {
         $start = $this->currentPeriodStart($now);
 

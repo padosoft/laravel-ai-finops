@@ -3,6 +3,22 @@
 Non-obvious discoveries, API contract details, test workarounds, and lessons learned (including from
 Copilot review comments). **Load this before working and pass it to every subagent.** Dated `YYYY-MM-DD`.
 
+## 2026-12-13 — 2.0 (laravel/ai 1.x, request-path safety)
+
+- **laravel/ai 1.0 renamed Usage**: `inputTokens`/`outputTokens` only on `Usage`; cache read/write and
+  reasoning are nullable props of `TextUsage` (input already includes cache tokens, output already
+  includes reasoning — same contract as our CostCalculator). `EmbeddingsResponse::$usage` is a `Usage`.
+- **Http::globalResponseMiddleware cannot see the request**; `Http::globalMiddleware` (Guzzle handler
+  middleware) can: host filter + `$options['stream']`. Never read a non-seekable body.
+- **Listener resolution can throw before the handler runs**: register laravel/ai listeners as closures
+  that resolve + call inside try/catch (`safeListen`), not `[Class, 'method']` arrays.
+- **Counters**: `incrementEach()` returns affected rows; 0 ⇒ seed with `insertOrIgnore` (ledger SUM)
+  then increment again — atomic and portable (SQLite/MySQL/Postgres). Global scope uses `scope_id=''`.
+- **Testbench reserved names** also include `json()` and `seed()` (public on the base TestCase).
+- **`runningInConsole()` is cached** in `Application::$isRunningInConsole`; set it by reflection to test
+  the HTTP-only `terminating` recording path.
+- `Http::fake()` stubs accumulate and the first match wins: use `Http::sequence()` for "ok then fail".
+
 ## 2026-05-27 — Ecosystem & architecture facts
 
 - **Backbone = `laravel/ai`.** Verified via composer.json that Padosoft AI packages depend on the

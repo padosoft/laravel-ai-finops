@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelAiFinOps;
 
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Contracts\Cache\Factory as CacheFactory;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Contracts\Foundation\CachesRoutes;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\ServiceProvider;
@@ -20,10 +25,12 @@ use Laravel\Ai\Events\ToolFailed;
 use Laravel\Ai\Events\ToolInvoked;
 use Padosoft\Iam\Contracts\Delegation\DelegationBudgetGuard;
 use Padosoft\LaravelAiFinOps\Audit\AuditObserver;
+use Padosoft\LaravelAiFinOps\Budgets\SpendCounters;
 use Padosoft\LaravelAiFinOps\Console\CapturePricesCommand;
 use Padosoft\LaravelAiFinOps\Console\CheckAlertsCommand;
 use Padosoft\LaravelAiFinOps\Console\PruneLedgerCommand;
 use Padosoft\LaravelAiFinOps\Console\ReportCommand;
+use Padosoft\LaravelAiFinOps\Console\SyncPricesCommand;
 use Padosoft\LaravelAiFinOps\Contracts\ActualCostResolver;
 use Padosoft\LaravelAiFinOps\Contracts\CopilotProvider;
 use Padosoft\LaravelAiFinOps\Contracts\GuardrailProvider;
@@ -34,9 +41,11 @@ use Padosoft\LaravelAiFinOps\Contracts\TokenEstimator;
 use Padosoft\LaravelAiFinOps\Contracts\UsageRecorder;
 use Padosoft\LaravelAiFinOps\Copilot\NullCopilotProvider;
 use Padosoft\LaravelAiFinOps\Delegation\LedgerDelegationBudgetGuard;
+use Padosoft\LaravelAiFinOps\Exceptions\BudgetExceededException;
 use Padosoft\LaravelAiFinOps\Guardrails\NullGuardrailProvider;
 use Padosoft\LaravelAiFinOps\Ledger\DatabaseRunEventRecorder;
 use Padosoft\LaravelAiFinOps\Ledger\DatabaseUsageRecorder;
+use Padosoft\LaravelAiFinOps\Ledger\DeferredLedgerBuffer;
 use Padosoft\LaravelAiFinOps\Metering\MeteringListener;
 use Padosoft\LaravelAiFinOps\Metering\RunObserver;
 use Padosoft\LaravelAiFinOps\Models\Budget;
@@ -46,6 +55,7 @@ use Padosoft\LaravelAiFinOps\Models\Policy;
 use Padosoft\LaravelAiFinOps\Models\PricingOverride;
 use Padosoft\LaravelAiFinOps\Models\SpendApproval;
 use Padosoft\LaravelAiFinOps\Models\SubscriptionWindow;
+use Padosoft\LaravelAiFinOps\Observability\FailureReporter;
 use Padosoft\LaravelAiFinOps\Policies\EnforcementListener;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\ActualCostResolverManager;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\FalUnitCostResolver;
@@ -61,6 +71,7 @@ use Padosoft\LaravelAiFinOps\Pricing\PricingRegistry;
 use Padosoft\LaravelAiFinOps\Pricing\PricingSourceManager;
 use Padosoft\LaravelAiFinOps\Routing\NullQualityScoreProvider;
 use Padosoft\LaravelAiFinOps\Support\TraceContext;
+use Throwable;
 use Yethee\Tiktoken\EncoderProvider;
 
 class LaravelAiFinOpsServiceProvider extends ServiceProvider
@@ -83,8 +94,21 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
         // usage accumulator that lets a terminal failure be billed for the steps
         // that already completed. A fresh instance per event would lose it.
         $this->app->singleton(RunObserver::class);
+        $this->app->singleton(FailureReporter::class);
+        $this->app->singleton(SpendCounters::class);
+        $this->app->singleton(DeferredLedgerBuffer::class);
+
+        // Network price feeds read/write the PLATFORM pricing cache
+        // (`pricing.cache_store`): one shared copy, never a per-tenant one.
+        $this->app->singleton(LiteLLMPricingSource::class, fn ($app) => new LiteLLMPricingSource(
+            $app->make(Factory::class), self::pricingCache($app), $app['config'],
+        ));
+        $this->app->singleton(OpenRouterPricingSource::class, fn ($app) => new OpenRouterPricingSource(
+            $app->make(Factory::class), self::pricingCache($app), $app['config'],
+        ));
+
         // Back-compat: the bare PricingSource binding stays the LiteLLM base.
-        $this->app->singleton(PricingSource::class, LiteLLMPricingSource::class);
+        $this->app->singleton(PricingSource::class, fn ($app) => $app->make(LiteLLMPricingSource::class));
 
         // The manager owns every source; PricingRegistry resolves through it.
         $this->app->singleton(PricingSourceManager::class, fn ($app) => new PricingSourceManager([
@@ -168,8 +192,11 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
                 PruneLedgerCommand::class,
                 CheckAlertsCommand::class,
                 CapturePricesCommand::class,
+                SyncPricesCommand::class,
             ]);
         }
+
+        $this->bootPriceSyncSchedule();
 
         if (! config('ai-finops.enabled', true)) {
             return;
@@ -184,10 +211,9 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
 
     /**
      * Recover the provider's billed cost that laravel/ai discards: a global Http
-     * response middleware captures OpenRouter-shaped `usage.cost` into the scoped
-     * RawResponseCapture. Laravel's response middleware does not expose the request
-     * URL/host, so matching is by body shape (usage.cost field) rather than by host.
-     * Opt-in and captures ONLY the usage/cost block — never message content.
+     * handler middleware captures OpenRouter-shaped `usage.cost` into the scoped
+     * RawResponseCapture — only for `actual_cost.hosts`, never on streams, only
+     * JSON bodies. Opt-in; captures ONLY the usage/cost block, never content.
      * The capture is resolved lazily so it stays request-scoped (Octane-safe).
      */
     private function bootActualCostCapture(): void
@@ -197,11 +223,57 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
         }
 
         $storeRaw = (bool) config('ai-finops.pricing.actual_cost.store_raw', false);
+        $hosts = array_values((array) config('ai-finops.pricing.actual_cost.hosts', ['openrouter.ai']));
 
-        Http::globalResponseMiddleware(fn ($response) => HttpUsageCaptureMiddleware::make(
-            $this->app->make(RawResponseCapture::class),
+        Http::globalMiddleware(HttpUsageCaptureMiddleware::handler(
+            fn () => $this->app->make(RawResponseCapture::class),
             $storeRaw,
-        )($response));
+            $hosts,
+        ));
+    }
+
+    /** The cache store holding the downloaded price feeds (`pricing.cache_store`). */
+    public static function pricingCache(Application $app): CacheRepository
+    {
+        $store = $app['config']->get('ai-finops.pricing.cache_store');
+
+        return $app->make(CacheFactory::class)->store(is_string($store) && $store !== '' ? $store : null);
+    }
+
+    /**
+     * Price feeds are refreshed ONLY by `ai-finops:sync-prices`, scheduled here on
+     * `pricing.sync_cron` (the host just runs `schedule:run`). Opt out with
+     * `pricing.schedule=false` and schedule the command yourself.
+     */
+    private function bootPriceSyncSchedule(): void
+    {
+        if (! config('ai-finops.pricing.schedule', true)) {
+            return;
+        }
+
+        $this->callAfterResolving(Schedule::class, function (Schedule $schedule): void {
+            $schedule->command('ai-finops:sync-prices')
+                ->cron((string) config('ai-finops.pricing.sync_cron', '0 4 * * *'))
+                ->withoutOverlapping();
+        });
+    }
+
+    /**
+     * Register a laravel/ai listener that can never break the AI call: resolving
+     * the handler or running it may fail, the failure is reported and swallowed.
+     *
+     * @param  class-string  $event
+     * @param  class-string  $class
+     */
+    private function safeListen(Dispatcher $events, string $event, string $class, string $method, string $stage): void
+    {
+        $events->listen($event, function (object $payload) use ($class, $method, $stage): void {
+            try {
+                $this->app->make($class)->{$method}($payload);
+            } catch (Throwable $e) {
+                $this->app->make(FailureReporter::class)->report($stage, $e, ['event' => $payload::class]);
+            }
+        });
     }
 
     /** Observe governance models so mutations land in the audit log. */
@@ -245,9 +317,9 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
 
         $events = $this->app['events'];
 
-        $events->listen(AgentPrompted::class, [MeteringListener::class, 'handleAgentPrompted']);
-        $events->listen(AgentStreamed::class, [MeteringListener::class, 'handleAgentPrompted']);
-        $events->listen(EmbeddingsGenerated::class, [MeteringListener::class, 'handleEmbeddingsGenerated']);
+        $this->safeListen($events, AgentPrompted::class, MeteringListener::class, 'handleAgentPrompted', 'metering');
+        $this->safeListen($events, AgentStreamed::class, MeteringListener::class, 'handleAgentPrompted', 'metering');
+        $this->safeListen($events, EmbeddingsGenerated::class, MeteringListener::class, 'handleEmbeddingsGenerated', 'metering');
 
         $this->bootRunObserver($events);
     }
@@ -269,15 +341,15 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
             return;
         }
 
-        $events->listen(StepCompleted::class, [RunObserver::class, 'handleStepCompleted']);
-        $events->listen(StepFailed::class, [RunObserver::class, 'handleStepFailed']);
-        $events->listen(ToolInvoked::class, [RunObserver::class, 'handleToolInvoked']);
-        $events->listen(ToolFailed::class, [RunObserver::class, 'handleToolFailed']);
-        $events->listen(AgentFailed::class, [RunObserver::class, 'handleAgentFailed']);
+        $this->safeListen($events, StepCompleted::class, RunObserver::class, 'handleStepCompleted', 'run_events');
+        $this->safeListen($events, StepFailed::class, RunObserver::class, 'handleStepFailed', 'run_events');
+        $this->safeListen($events, ToolInvoked::class, RunObserver::class, 'handleToolInvoked', 'run_events');
+        $this->safeListen($events, ToolFailed::class, RunObserver::class, 'handleToolFailed', 'run_events');
+        $this->safeListen($events, AgentFailed::class, RunObserver::class, 'handleAgentFailed', 'run_events');
 
         // Releases the in-flight accumulator: a run that succeeded was already
         // billed as a whole by the metering listener.
-        $events->listen(AgentPrompted::class, [RunObserver::class, 'handleAgentPrompted']);
+        $this->safeListen($events, AgentPrompted::class, RunObserver::class, 'handleAgentPrompted', 'run_events');
     }
 
     /**
@@ -297,8 +369,22 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
 
         $events = $this->app['events'];
 
-        $events->listen(PromptingAgent::class, [EnforcementListener::class, 'handlePromptingAgent']);
-        $events->listen(GeneratingEmbeddings::class, [EnforcementListener::class, 'handleGeneratingEmbeddings']);
+        // A deliberate block (BudgetExceededException) must reach the caller; any
+        // other error — even resolving the listener — fails open and is reported.
+        foreach ([
+            PromptingAgent::class => 'handlePromptingAgent',
+            GeneratingEmbeddings::class => 'handleGeneratingEmbeddings',
+        ] as $event => $method) {
+            $events->listen($event, function (object $payload) use ($method): void {
+                try {
+                    $this->app->make(EnforcementListener::class)->{$method}($payload);
+                } catch (BudgetExceededException $e) {
+                    throw $e;
+                } catch (Throwable $e) {
+                    $this->app->make(FailureReporter::class)->report('enforcement', $e, ['event' => $payload::class]);
+                }
+            });
+        }
     }
 
     private function bootRoutes(): void
@@ -307,9 +393,15 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
             return;
         }
 
+        // 2.0: `routes.domain` pins every package route to one host (e.g. the
+        // platform console) instead of answering on every domain of the app.
         $routes = __DIR__.'/../routes/api.php';
-        if (is_file($routes)) {
-            $this->loadRoutesFrom($routes);
+        if (is_file($routes) && ! ($this->app instanceof CachesRoutes && $this->app->routesAreCached())) {
+            $domain = config('ai-finops.routes.domain');
+
+            $router = $this->app['router'];
+            $group = is_string($domain) && $domain !== '' ? ['domain' => $domain] : [];
+            $router->group($group, $routes);
         }
     }
 }

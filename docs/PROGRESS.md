@@ -3,6 +3,20 @@
 Dated work log (YYYY-MM-DD). Newest first. Records what was done and the resume point so any session can
 continue cleanly after an interruption.
 
+## 2026-12-13
+
+### 2.0.0 — laravel/ai ^1.6 + production hardening — 🔄 PR open (branch `feat/2.0`)
+- Scope approved by the integrating app (Timbratore): laravel/ai ^1.6 (conflict <1.6, CI matrix
+  1.6 + latest × PHP 8.3/8.4/8.5 × Laravel 12/13); hooks never fail the call (`FailureReporter`,
+  `MeteringFailed`); feeds only via scheduled `ai-finops:sync-prices` into `pricing.cache_store`;
+  actual-cost middleware scoped to hosts / non-streaming / JSON; `recording.mode`
+  sync|terminating|queue; budget spend from `ai_finops_spend_counters` + composite ledger indexes;
+  user + TraceContext in pre-flight; base currency via `currency.rates`; `SpendReport`; typed
+  `BudgetExceededException::$kind`; `routes.domain`. UPGRADE.md + CHANGELOG.md.
+- 253 PHPUnit green locally (PHP 8.5, laravel/ai 1.6.0, Laravel 13); new tests in `tests/Feature/V2/`.
+- **NEXT:** CI green on the PR → merge + tag v2.0.0 (orchestrator). Admin needs a release widening
+  `padosoft/laravel-ai-finops` to `^1.7 || ^2.0`.
+
 ## 2026-06-01
 
 ### M9 — Cost resolution cascade — ✅ MERGED (PR #14) + RELEASED v1.2.0 (2026-06-01)

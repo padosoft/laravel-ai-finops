@@ -52,6 +52,9 @@ final readonly class AiCallEnvelope
         // the run-events table, so a ledger row can always be placed inside the run
         // it belongs to.
         public ?string $invocationId = null,
+        // 2.0: who pays the provider — 'platform' (your key) or 'tenant' (the
+        // customer's own key). Set via TraceContext `key_source`.
+        public ?string $keySource = null,
     ) {}
 
     public function withStatus(CallStatus $status): self
@@ -116,6 +119,7 @@ final readonly class AiCallEnvelope
             'billed_currency' => $this->billedCurrency,
             'delegation_grant_id' => $this->delegationGrantId,
             'invocation_id' => $this->invocationId,
+            'key_source' => $this->keySource,
             // Returned as a raw array; the UsageRecord model's `array` cast encodes
             // it on write (encoding here too would double-encode the JSON).
             'metadata' => $this->metadata === [] ? null : $this->metadata,
@@ -159,6 +163,7 @@ final readonly class AiCallEnvelope
             billedCurrency: $data['billed_currency'] ?? null,
             delegationGrantId: $data['delegation_grant_id'] ?? null,
             invocationId: $data['invocation_id'] ?? null,
+            keySource: $data['key_source'] ?? null,
         );
     }
 
@@ -189,6 +194,7 @@ final readonly class AiCallEnvelope
             billedCurrency: $overrides['billedCurrency'] ?? $this->billedCurrency,
             delegationGrantId: $overrides['delegationGrantId'] ?? $this->delegationGrantId,
             invocationId: $overrides['invocationId'] ?? $this->invocationId,
+            keySource: $overrides['keySource'] ?? $this->keySource,
         );
     }
 

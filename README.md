@@ -9,7 +9,7 @@ Official documentation: **https://doc.laravel-ai-finops.padosoft.com**
   <a href="https://github.com/padosoft/laravel-ai-finops/actions/workflows/ci.yml"><img src="https://github.com/padosoft/laravel-ai-finops/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/PHP-8.3%20%7C%208.4%20%7C%208.5-777BB4" alt="PHP">
   <img src="https://img.shields.io/badge/Laravel-12%20%7C%2013-FF2D20" alt="Laravel">
-  <img src="https://img.shields.io/badge/laravel%2Fai-0.6%20%7C%200.7-6366F1" alt="laravel/ai">
+  <img src="https://img.shields.io/badge/laravel%2Fai-%5E1.6-6366F1" alt="laravel/ai">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License">
 </p>
 
@@ -26,6 +26,7 @@ enforce policies, attribute spend, forecast overruns and route by quality‑per�
 - [Why it's different](#why-its-different)
 - [Quick start](#quick-start)
 - [How it works](#how-it-works)
+- [Running it in production (2.0)](#running-it-in-production-20)
 - [Features](#features)
 - [Web Admin Panel](#web-admin-panel)
 - [API overview](#api-overview)
@@ -90,8 +91,11 @@ php artisan vendor:publish --tag=ai-finops-migrations
 php artisan migrate
 ```
 
-That's it — if you're already using `laravel/ai`, **metering starts automatically**. Every agent
-prompt, embedding and stream is priced and written to the usage ledger.
+That's it — if you're already using `laravel/ai` (**^1.6**; older versions are declared in
+`conflict`), **metering starts automatically**. Every agent prompt, embedding and stream is priced and
+written to the usage ledger. Price feeds are downloaded **only** by the scheduled
+`ai-finops:sync-prices` command (the package schedules it; make sure `schedule:run` is running) — never
+inside a request. Upgrading from 1.x? Read [UPGRADE.md](UPGRADE.md).
 
 Add a budget and watch enforcement kick in:
 
@@ -101,7 +105,7 @@ use Padosoft\LaravelAiFinOps\Models\Budget;
 Budget::create([
     'name' => 'Monthly cap', 'scope_type' => 'global',
     // Budgets compare against spend in the base currency (default USD). Set
-    // ai-finops.currency.base (and an FX provider) to budget in another currency.
+    // ai-finops.currency.base = 'EUR' (plus currency.rates for USD feeds) to budget in euro.
     'limit_amount' => 500, 'currency' => 'USD', 'period' => 'monthly',
     'soft_limit_pct' => 80, 'hard' => true,
 ]);
@@ -133,13 +137,84 @@ cost, currency, tenant, cost‑center, agent step, purpose, `trace‑id`). It fl
    `tokens_estimated`, `billed_cost`, and frozen price provenance (source, exact rates, upstream
    provider) → budgets, forecasts and alerts update.
 
-3. **Run shape** *(needs `laravel/ai` ^0.11)* — alongside the one row that prices the run, each
+3. **Run shape** — alongside the one row that prices the run, each
    generation **step** and each **tool** invocation is recorded with its usage, its wall time and,
    when it threw, its exception. A run delegated from another agent's tool records the invocation and
    the tool call it came from, so the chain can be walked in either direction.
 
 The envelope is also the **cross‑package contract**: any Padosoft package can populate its context
 tags so FinOps attributes and governs spend consistently.
+
+**The hooks never break the AI call (2.0).** Metering, run events and budget counters swallow their own
+errors: each one is logged as `ai-finops.<stage>.failed` (no prompt text), counted
+(`FailureReporter::failures('metering')`) and dispatched as `Events\MeteringFailed` for your metrics.
+Only a deliberate block — `BudgetExceededException` — ever stops a call; an infrastructure error in the
+pre‑flight check fails open and is reported the same way.
+
+---
+
+## Running it in production (2.0)
+
+| Concern | What the package does | Config |
+|---|---|---|
+| Price feeds | Read‑only on the request path; one small cache key per model; downloaded only by `ai-finops:sync-prices` (auto‑scheduled on `pricing.sync_cron`); a failed sync keeps the last known prices; manual prices are the fallback | `pricing.cache_store` (a **platform‑wide** store, not a tenant‑prefixed one), `pricing.schedule`, `pricing.memo_ttl` |
+| Actual billed cost | The HTTP middleware only inspects responses of requests to `actual_cost.hosts`, never streams (`stream` option, `text/event-stream`, non‑seekable bodies) and only JSON | `pricing.actual_cost.*` |
+| Ledger writes | `sync`, `terminating` (after the response) or `queue` (`RecordUsageJob`, retried). Every fallback is a direct write; a row that still cannot be written is logged in full for replay | `recording.mode`, `recording.queue.*` |
+| Budget spend | Atomic per‑period counters (`ai_finops_spend_counters`), seeded once from the ledger; the pre‑flight check reads one row per hard budget instead of a `SUM`. Composite ledger indexes `(tenant_id, created_at)`, `(tenant_id, purpose_tag, created_at)`, `(user_id, created_at)` | `budgets.spend_source` (`counters` \| `ledger`) |
+| Attribution | Tenant, **user**, purpose, cost center, agent step and key source come from `TraceContext` first, then the resolvers — identically in metering and in the pre‑flight check, so user/purpose budgets work | `tenancy.resolver`, `users.resolver`, `users.from_auth` |
+| Currency | Any base currency (e.g. EUR) without an FX service: manual EUR prices are stored as‑is, USD feed prices are converted with a static rate; with no rate a cost keeps its own currency (never relabelled 1:1) | `currency.base`, `currency.rates`, `currency.fx_provider` |
+| HTTP routes | Can be switched off, pinned to one domain, wrapped in your middleware | `routes.enabled`, `routes.domain`, `routes.middleware`, `routes.auth_middleware` |
+
+### Multi‑tenant with one database per customer
+
+Keep the FinOps tables on the **platform** connection and stamp each row with the customer key:
+
+```php
+// config/ai-finops.php
+'storage' => ['connection' => 'platform'],          // ledger, budgets, counters, prices: platform DB
+'tenancy' => [
+    'enabled'  => true,
+    'resolver' => fn () => app(TenantManager::class)->current()?->key, // works in jobs too
+],
+'routes' => ['enabled' => false],                    // or 'domain' => 'console.example.com'
+```
+
+Run the package migrations once, on the platform database. Around each AI feature, set what the
+resolvers cannot know:
+
+```php
+app(TraceContext::class)->within(
+    ['purpose_tag' => 'assistant', 'key_source' => $customerOwnKey ? 'tenant' : 'platform'],
+    fn () => $agent->stream($prompt),
+);
+```
+
+Read it back for a console page with `Reporting\SpendReport` — every method takes a `[from, to)` window
+and an optional tenant, groups by currency and returns plain arrays (`calls`, `tokens_input`,
+`tokens_output`, `cost`, `avg_cost`):
+
+```php
+$report = app(\Padosoft\LaravelAiFinOps\Reporting\SpendReport::class);
+$report->byTenant($from, $to);              // spend per customer
+$report->byPurpose($from, $to, 'acme');     // per feature (purpose_tag)
+$report->byModel($from, $to);               // per provider + model
+$report->daily($from, $to, 'acme');         // trend
+$report->byKeySource($from, $to);           // platform key vs customer key
+$report->byCostMethod($from, $to);          // actual vs computed vs estimated vs covered
+```
+
+A hard budget per customer is a `Budget` with `scope_type = 'tenant'`, `scope_id = <customer key>`.
+When it blocks, the caller gets a typed exception it can tell apart from a provider error (laravel/ai
+never fails over on it):
+
+```php
+try {
+    $response = $agent->prompt($text);
+} catch (\Padosoft\LaravelAiFinOps\Exceptions\BudgetExceededException $e) {
+    // $e->kind: BlockKind::Budget | KillSwitch | Policy | Approval | Guardrail
+    // $e->budgetId, $e->policyId, $e->tenantId, $e->blockReason (internal, not for end users)
+}
+```
 
 ---
 
@@ -148,7 +223,7 @@ tags so FinOps attributes and governs spend consistently.
 | Area | What you get |
 |------|--------------|
 | Metering | Single `laravel/ai` hook; immutable usage ledger; multimodal token tracking |
-| **Run shape** *(new)* | Per‑step cost, per‑tool wall time and the **who‑called‑whom chain** of agents invoked as tools — from the run events `laravel/ai` 0.11 emits. A five‑step run stops being one number |
+| **Run shape** *(new)* | Per‑step cost, per‑tool wall time and the **who‑called‑whom chain** of agents invoked as tools — from the run events `laravel/ai` emits. A five‑step run stops being one number |
 | **Failed‑run spend** *(new)* | A run that dies mid‑way never emits `AgentPrompted`, so every token it burned was invisible. Steps are accumulated and billed once, when the failure is terminal |
 | Pricing | Multi‑source: LiteLLM ⊕ OpenRouter (live) ⊕ manual (regolo, EUR/per‑1M); per‑provider authority map → freshest‑sync → env tie‑break; overrides win; cache/discount aware |
 | Subscriptions | Flat‑rate coverage windows → covered calls cost €0 (tokens tracked); per‑provider overhead % for estimates |
@@ -194,12 +269,13 @@ Then open `/admin/ai-finops`. The panel consumes this package's API (session + C
 
 All endpoints are mounted under `config('ai-finops.routes.prefix')` (default `api/ai-finops`, i.e.
 URL path `/api/ai-finops`). The public `health` probe is open; every other endpoint is wrapped with
-`auth_middleware`.
+`auth_middleware`. Set `routes.domain` to answer on one host only, or `routes.enabled=false` to
+register none.
 
 `usage` (rows carry `cost_method` · `tokens_estimated` · `billed_cost`) · `usage/{id}` ·
 `usage/{traceId}/trace` · `runs` (one row per invocation: steps, tools, failures, cost) · `runs/{invocationId}` (steps, tools, ledger rows, parent run and the runs it delegated to) · `diagnostics/estimate` (token counts **or** a `prompt`/`messages` to estimate) ·
 `pricing/models` (`?source=`) ·
-`pricing/sync` · `pricing/sync/status` (per‑source + `has_openrouter_key`) · `pricing/overrides` ·
+`pricing/sync` (queues a `SyncPricesJob`, 202) · `pricing/sync/status` (per‑source + `has_openrouter_key`) · `pricing/overrides` ·
 `pricing/subscription-windows` (flat‑rate €0 canoni) · `budgets/*` · `policies/*` ·
 `approvals/*` · `cost-centers` · `chargeback/report` · `routing/*` · `forecast` · `anomalies` ·
 `whatif/*` · `footprint/*` · `credits/pools/*` · `alerts/*` · `price-watch/*` · `copilot/*` ·
@@ -228,6 +304,7 @@ php artisan ai-finops:report --days=30     # spend summary
 php artisan ai-finops:prune --days=730     # ledger retention
 php artisan ai-finops:check-alerts         # evaluate alert thresholds (schedule it)
 php artisan ai-finops:capture-prices       # snapshot watched model prices
+php artisan ai-finops:sync-prices          # download price feeds into the platform cache (auto-scheduled)
 ```
 
 ---
@@ -286,8 +363,8 @@ Feed‑less providers (e.g. **regolo.ai**, EUR / per‑1M) are entered by hand v
 active — the raw ledger stays pass‑through truth.
 
 **Cost cascade & actual‑cost recovery.** Opt in to recover the provider's real billed cost that
-`laravel/ai` discards (it keeps tokens only); a global HTTP middleware captures `usage.cost` for the
-listed hosts (never message content). Token estimation (cascade case c) is built‑in; install the
+`laravel/ai` discards (it keeps tokens only); a global HTTP middleware captures `usage.cost` only from
+JSON responses of the listed hosts, never from streams (and never message content). Token estimation (cascade case c) is built‑in; install the
 optional **`yethee/tiktoken`** for exact OpenAI/compatible counts (the heuristic is used otherwise):
 
 ```php
@@ -297,7 +374,8 @@ optional **`yethee/tiktoken`** for exact OpenAI/compatible counts (the heuristic
     'actual_cost' => [
         'enabled'   => env('AI_FINOPS_ACTUAL_COST', false), // capture provider usage.cost (e.g. OpenRouter)
         'hosts'     => ['openrouter.ai'],
-        'openrouter' => ['generation_lookup' => false, 'credit_to_currency' => 1.0],
+        // credit_to_currency null: credits are USD, converted via currency.rates
+        'openrouter' => ['generation_lookup' => false, 'credit_to_currency' => null],
     ],
     'token_estimation' => ['enabled' => true, 'expected_output_ratio' => 1.0],
 ],
@@ -319,7 +397,9 @@ vendor/bin/phpunit          # Unit + Feature + E2E
 vendor/bin/pint --test      # code style
 ```
 
-The suite is hermetic (no network) and runs on PHP 8.3 / 8.4 / 8.5 in CI.
+The suite is hermetic (no network). CI runs it on PHP 8.3 / 8.4 / 8.5 × Laravel 12 / 13 ×
+`laravel/ai` 1.6 (lowest) and the newest ^1.6, so a rename in a laravel/ai minor breaks CI, not
+production.
 
 ---
 

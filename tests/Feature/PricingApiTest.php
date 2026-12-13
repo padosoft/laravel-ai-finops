@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Padosoft\LaravelAiFinOps\Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Bus;
 use Padosoft\LaravelAiFinOps\Contracts\PricingSource;
+use Padosoft\LaravelAiFinOps\Jobs\SyncPricesJob;
 use Padosoft\LaravelAiFinOps\Models\PricingOverride;
 use Padosoft\LaravelAiFinOps\Tests\Support\ArrayPricingSource;
 use Padosoft\LaravelAiFinOps\Tests\TestCase;
@@ -36,12 +38,16 @@ class PricingApiTest extends TestCase
             ->assertJsonPath('data.0.model', 'claude-haiku-4.5');
     }
 
-    public function test_sync_reports_model_count_and_timestamp(): void
+    public function test_sync_is_queued_never_downloaded_in_the_request(): void
     {
+        Bus::fake();
+
         $this->postJson('/api/ai-finops/pricing/sync')
-            ->assertOk()
-            ->assertJsonPath('synced', true)
+            ->assertStatus(202)
+            ->assertJsonPath('queued', true)
             ->assertJsonPath('models', 2);
+
+        Bus::assertDispatched(SyncPricesJob::class);
 
         $this->getJson('/api/ai-finops/pricing/sync/status')
             ->assertOk()

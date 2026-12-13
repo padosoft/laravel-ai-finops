@@ -7,7 +7,7 @@ namespace Padosoft\LaravelAiFinOps\Tests\Feature;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Ai\Responses\AgentResponse;
 use Laravel\Ai\Responses\Data\Meta;
-use Laravel\Ai\Responses\Data\Usage;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Padosoft\LaravelAiFinOps\Metering\MeteringListener;
 use Padosoft\LaravelAiFinOps\Models\UsageRecord;
 use Padosoft\LaravelAiFinOps\Support\TraceContext;
@@ -22,7 +22,7 @@ class TraceContextTest extends TestCase
         $trace = $this->app->make(TraceContext::class);
         $listener = $this->app->make(MeteringListener::class);
 
-        $response = fn () => new AgentResponse('inv', 'x', new Usage(promptTokens: 10, completionTokens: 5), new Meta(provider: 'openai', model: 'gpt-5.1'));
+        $response = fn () => new AgentResponse('inv', 'x', new TextUsage(inputTokens: 10, outputTokens: 5), new Meta(provider: 'openai', model: 'gpt-5.1'));
 
         $trace->within(['trace_id' => 'run-1', 'agent_step' => 'plan', 'cost_center' => 'rnd', 'tenant_id' => 'acme', 'purpose_tag' => 'agent'], function () use ($listener, $response) {
             $listener->recordAgentResponse('ignored-invocation', $response());
@@ -53,7 +53,7 @@ class TraceContextTest extends TestCase
     {
         $listener = $this->app->make(MeteringListener::class);
         $this->app->make(TraceContext::class)->within(['trace_id' => 'run-q'], function () use ($listener) {
-            $listener->recordAgentResponse('inv', new AgentResponse('inv', 'x', new Usage(promptTokens: 1), new Meta(provider: 'openai', model: 'gpt-5.1')));
+            $listener->recordAgentResponse('inv', new AgentResponse('inv', 'x', new TextUsage(inputTokens: 1), new Meta(provider: 'openai', model: 'gpt-5.1')));
         });
 
         $this->getJson('/api/ai-finops/usage/run-q/trace')

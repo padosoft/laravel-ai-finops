@@ -33,8 +33,13 @@ class OpenRouterCostResolver implements ActualCostResolver
             return null;
         }
 
-        $base = (string) $this->config->get('ai-finops.currency.base', 'USD');
-        $rate = (float) $this->config->get('ai-finops.pricing.actual_cost.openrouter.credit_to_currency', 1.0);
+        // OpenRouter credits are USD. 2.0: with no explicit `credit_to_currency` the
+        // amount stays in USD and the metering hook converts it to the base currency
+        // via `currency.rates` (never a silent 1:1 relabel). An explicit factor keeps
+        // the 1.x behaviour: amount × factor, labelled in the base currency.
+        $factor = $this->config->get('ai-finops.pricing.actual_cost.openrouter.credit_to_currency');
+        $currency = is_numeric($factor) ? (string) $this->config->get('ai-finops.currency.base', 'USD') : 'USD';
+        $rate = is_numeric($factor) ? (float) $factor : 1.0;
 
         $amount = $sum['cost'] * $rate;
         $tokens = $sum['tokens']; // sumCost() always returns a TokenUsage
@@ -49,7 +54,7 @@ class OpenRouterCostResolver implements ActualCostResolver
 
         return new ResolvedActualCost(
             amount: $amount,
-            currency: $base,
+            currency: $currency,
             tokens: $tokens,
             source: 'openrouter',
         );

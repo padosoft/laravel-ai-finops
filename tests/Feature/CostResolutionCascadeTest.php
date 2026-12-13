@@ -8,11 +8,13 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Factory as Http;
 use Laravel\Ai\Responses\AgentResponse;
 use Laravel\Ai\Responses\Data\Meta;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Laravel\Ai\Responses\Data\Usage;
 use Padosoft\LaravelAiFinOps\Contracts\UsageRecorder;
 use Padosoft\LaravelAiFinOps\Metering\MeteringListener;
 use Padosoft\LaravelAiFinOps\Models\PricingOverride;
 use Padosoft\LaravelAiFinOps\Models\UsageRecord;
+use Padosoft\LaravelAiFinOps\Observability\FailureReporter;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\ActualCostResolverManager;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\CostResolutionService;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\HeuristicTokenEstimator;
@@ -21,6 +23,7 @@ use Padosoft\LaravelAiFinOps\Pricing\Cost\RawResponseCapture;
 use Padosoft\LaravelAiFinOps\Pricing\CostCalculator;
 use Padosoft\LaravelAiFinOps\Pricing\PricingRegistry;
 use Padosoft\LaravelAiFinOps\Pricing\PricingSourceManager;
+use Padosoft\LaravelAiFinOps\Support\FxConverter;
 use Padosoft\LaravelAiFinOps\Support\TenantResolver;
 use Padosoft\LaravelAiFinOps\Support\TraceContext;
 use Padosoft\LaravelAiFinOps\Tests\Support\ArrayPricingSource;
@@ -65,10 +68,12 @@ class CostResolutionCascadeTest extends TestCase
             $costs,
             $this->app->make(TenantResolver::class),
             $this->app->make(TraceContext::class),
+            $this->app->make(FxConverter::class),
+            $this->app->make(FailureReporter::class),
         ));
     }
 
-    private function meter(string $trace, string $provider, string $model, Usage $usage, string $text = 'answer', mixed $prompt = null): UsageRecord
+    private function meter(string $trace, string $provider, string $model, TextUsage $usage, string $text = 'answer', mixed $prompt = null): UsageRecord
     {
         $this->app->make(MeteringListener::class)->recordAgentResponse(
             $trace,
@@ -84,7 +89,7 @@ class CostResolutionCascadeTest extends TestCase
     {
         $this->capture->push(['id' => 'gen-1', 'cost' => 0.0042, 'prompt_tokens' => 100, 'completion_tokens' => 50]);
 
-        $row = $this->meter('casea', 'openrouter', 'meta-llama/llama-3.3-70b-instruct', new Usage(promptTokens: 100, completionTokens: 50));
+        $row = $this->meter('casea', 'openrouter', 'meta-llama/llama-3.3-70b-instruct', new TextUsage(inputTokens: 100, outputTokens: 50));
 
         $this->assertSame('actual', $row->cost_method);
         $this->assertSame('0.00420000', (string) $row->cost_total);
@@ -95,7 +100,7 @@ class CostResolutionCascadeTest extends TestCase
     // (b) Token-bearing providers → method=computed = tokens × tariff.
     public function test_b_openai_computes_from_tokens(): void
     {
-        $row = $this->meter('caseb-oai', 'openai', 'gpt-5.1', new Usage(promptTokens: 1000, completionTokens: 500));
+        $row = $this->meter('caseb-oai', 'openai', 'gpt-5.1', new TextUsage(inputTokens: 1000, outputTokens: 500));
         // 1000*2e-6 + 500*8e-6 = 0.006
         $this->assertSame('computed', $row->cost_method);
         $this->assertSame('0.00600000', (string) $row->cost_total);
@@ -105,7 +110,7 @@ class CostResolutionCascadeTest extends TestCase
 
     public function test_b_anthropic_computes_from_tokens(): void
     {
-        $row = $this->meter('caseb-ant', 'anthropic', 'claude-opus-4', new Usage(promptTokens: 100, completionTokens: 100));
+        $row = $this->meter('caseb-ant', 'anthropic', 'claude-opus-4', new TextUsage(inputTokens: 100, outputTokens: 100));
         // 100*15e-6 + 100*75e-6 = 0.009
         $this->assertSame('computed', $row->cost_method);
         $this->assertSame('0.00900000', (string) $row->cost_total);
@@ -113,7 +118,7 @@ class CostResolutionCascadeTest extends TestCase
 
     public function test_b_gemini_computes_from_tokens(): void
     {
-        $row = $this->meter('caseb-gem', 'gemini', 'gemini-3-pro', new Usage(promptTokens: 2000, completionTokens: 1000));
+        $row = $this->meter('caseb-gem', 'gemini', 'gemini-3-pro', new TextUsage(inputTokens: 2000, outputTokens: 1000));
         // 2000*1e-6 + 1000*4e-6 = 0.006
         $this->assertSame('computed', $row->cost_method);
         $this->assertSame('0.00600000', (string) $row->cost_total);
@@ -128,7 +133,7 @@ class CostResolutionCascadeTest extends TestCase
             'unit' => 'per_million', 'currency' => 'EUR',
         ]);
 
-        $row = $this->meter('caseb-reg', 'regolo', 'llama-3.3-70b', new Usage(promptTokens: 1_000_000, completionTokens: 1_000_000));
+        $row = $this->meter('caseb-reg', 'regolo', 'llama-3.3-70b', new TextUsage(inputTokens: 1_000_000, outputTokens: 1_000_000));
 
         $this->assertSame('computed', $row->cost_method);
         // 1M*(0.60/1M) + 1M*(2.70/1M) = 0.60 + 2.70 = 3.30 EUR
@@ -143,7 +148,7 @@ class CostResolutionCascadeTest extends TestCase
             'casec',
             'whoknows',
             'mystery-model',
-            new Usage(promptTokens: 0, completionTokens: 0),
+            new TextUsage(inputTokens: 0, outputTokens: 0),
             text: 'this is the model answer text',
             prompt: 'this is the user prompt text',
         );
