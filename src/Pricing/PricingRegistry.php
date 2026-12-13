@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Padosoft\LaravelAiFinOps\Pricing;
 
 use Illuminate\Contracts\Config\Repository as Config;
+use Padosoft\LaravelAiFinOps\Contracts\IndexedPricingSource;
 use Padosoft\LaravelAiFinOps\Contracts\PricingSource;
 use Padosoft\LaravelAiFinOps\Models\PricingOverride;
 use Throwable;
@@ -17,11 +18,12 @@ use Throwable;
  *      the call's provider ("who actually bills you");
  *   3. otherwise the enabled source with the freshest `syncedAt()` wins, ties
  *      broken by `pricing.default_winner` order.
- * Per-request memoization avoids repeated source/DB hits inside a single process.
+ * Memoized per process for `pricing.memo_ttl` seconds (2.0), so a long-lived queue
+ * worker sees a fresh sync or a new manual price without being restarted.
  */
 class PricingRegistry
 {
-    /** @var array<string,ModelPrice|null> */
+    /** @var array<string,array{0: ModelPrice|null, 1: int}> */
     private array $memo = [];
 
     public function __construct(
@@ -33,8 +35,8 @@ class PricingRegistry
     {
         $key = $provider.'::'.$model;
 
-        if (array_key_exists($key, $this->memo)) {
-            return $this->memo[$key];
+        if (isset($this->memo[$key]) && (time() - $this->memo[$key][1]) < $this->memoTtl()) {
+            return $this->memo[$key][0];
         }
 
         $override = $this->override($model, $provider);
@@ -48,7 +50,20 @@ class PricingRegistry
             default => $override, // overrides_win=false but no base → still use override
         };
 
-        return $this->memo[$key] = $price;
+        $this->memo[$key] = [$price, time()];
+
+        return $price;
+    }
+
+    /** Drop the per-process memo (after a sync or a manual price change). */
+    public function flush(): void
+    {
+        $this->memo = [];
+    }
+
+    private function memoTtl(): int
+    {
+        return (int) $this->config->get('ai-finops.pricing.memo_ttl', 60);
     }
 
     public function sync(): int
@@ -105,8 +120,7 @@ class PricingRegistry
                 continue; // manual = override, already handled by precedence/map
             }
 
-            $all = $source->all();
-            if (! isset($all[$model]) || ! is_array($all[$model])) {
+            if ($this->lookup($source, $model) === null) {
                 continue;
             }
 
@@ -125,13 +139,26 @@ class PricingRegistry
 
     private function fromFeed(PricingSource $source, string $model): ?ModelPrice
     {
-        $all = $source->all();
+        $attr = $this->lookup($source, $model);
 
-        if (! isset($all[$model]) || ! is_array($all[$model])) {
-            return null;
+        return $attr === null ? null : ModelPrice::fromLiteLLM($model, $attr, $source->name(), $source->syncedAt());
+    }
+
+    /**
+     * One model's attributes: a single small cache read for indexed feeds, the
+     * catalog for plain sources.
+     *
+     * @return array<string,mixed>|null
+     */
+    private function lookup(PricingSource $source, string $model): ?array
+    {
+        if ($source instanceof IndexedPricingSource) {
+            return $source->find($model);
         }
 
-        return ModelPrice::fromLiteLLM($model, $all[$model], $source->name(), $source->syncedAt());
+        $all = $source->all();
+
+        return isset($all[$model]) && is_array($all[$model]) ? $all[$model] : null;
     }
 
     /** A later sync wins; equal/unknown freshness falls back to default_winner rank. */

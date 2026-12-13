@@ -10,6 +10,7 @@ use Laravel\Ai\Events\AgentPrompted;
 use Laravel\Ai\Events\EmbeddingsGenerated;
 use Laravel\Ai\Responses\AgentResponse;
 use Laravel\Ai\Responses\Data\Meta;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Laravel\Ai\Responses\Data\Usage;
 use Laravel\Ai\Responses\EmbeddingsResponse;
 use Padosoft\LaravelAiFinOps\Metering\MeteringListener;
@@ -33,7 +34,7 @@ class MeteringHookTest extends TestCase
         $response = new AgentResponse(
             'inv-1',
             'Hello world',
-            new Usage(promptTokens: 150, completionTokens: 60, cacheReadInputTokens: 20, reasoningTokens: 5),
+            new TextUsage(inputTokens: 150, outputTokens: 60, cacheReadInputTokens: 20, reasoningTokens: 5),
             new Meta(provider: 'openai', model: 'gpt-5.1'),
         );
 
@@ -55,7 +56,7 @@ class MeteringHookTest extends TestCase
     {
         $listener = $this->app->make(MeteringListener::class);
 
-        $response = new EmbeddingsResponse([[0.1, 0.2]], 320, new Meta(provider: 'openai', model: 'text-embedding-3-large'));
+        $response = new EmbeddingsResponse([[0.1, 0.2]], new Usage(inputTokens: 320), new Meta(provider: 'openai', model: 'text-embedding-3-large'));
 
         $listener->recordEmbeddings('inv-2', $response, 'text-embedding-3-large');
 
@@ -71,7 +72,7 @@ class MeteringHookTest extends TestCase
     {
         $listener = $this->app->make(MeteringListener::class);
 
-        $response = new EmbeddingsResponse([[0.1]], 10, new Meta(model: 'text-embedding-3-large'));
+        $response = new EmbeddingsResponse([[0.1]], new Usage(inputTokens: 10), new Meta(model: 'text-embedding-3-large'));
         $listener->recordEmbeddings('inv-emb', $response, 'text-embedding-3-large');
 
         $row = UsageRecord::query()->where('trace_id', 'inv-emb')->firstOrFail();
@@ -86,7 +87,7 @@ class MeteringHookTest extends TestCase
 
         $listener = $this->app->make(MeteringListener::class);
         $listener->recordAgentResponse('inv-3', new AgentResponse(
-            'inv-3', 'x', new Usage(promptTokens: 1), new Meta(provider: 'openai', model: 'gpt-5.1'),
+            'inv-3', 'x', new TextUsage(inputTokens: 1), new Meta(provider: 'openai', model: 'gpt-5.1'),
         ));
 
         $this->assertSame(0, UsageRecord::query()->where('trace_id', 'inv-3')->count());
@@ -101,7 +102,7 @@ class MeteringHookTest extends TestCase
 
         $listener = $this->app->make(MeteringListener::class);
         $listener->recordAgentResponse('inv-4', new AgentResponse(
-            'inv-4', 'x', new Usage(promptTokens: 10, completionTokens: 5), new Meta(provider: 'anthropic', model: 'claude-haiku-4.5'),
+            'inv-4', 'x', new TextUsage(inputTokens: 10, outputTokens: 5), new Meta(provider: 'anthropic', model: 'claude-haiku-4.5'),
         ));
 
         $this->assertSame('tenant-xyz', UsageRecord::query()->where('trace_id', 'inv-4')->value('tenant_id'));

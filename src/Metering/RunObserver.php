@@ -18,8 +18,10 @@ use Padosoft\LaravelAiFinOps\Data\RunEvent;
 use Padosoft\LaravelAiFinOps\Data\TokenUsage;
 use Padosoft\LaravelAiFinOps\Enums\RunEventKind;
 use Padosoft\LaravelAiFinOps\Enums\RunEventStatus;
+use Padosoft\LaravelAiFinOps\Observability\FailureReporter;
 use Padosoft\LaravelAiFinOps\Pricing\CostCalculator;
 use Padosoft\LaravelAiFinOps\Pricing\PricingRegistry;
+use Padosoft\LaravelAiFinOps\Support\FxConverter;
 use Padosoft\LaravelAiFinOps\Support\TenantResolver;
 use Padosoft\LaravelAiFinOps\Support\TraceContext;
 use Throwable;
@@ -67,6 +69,8 @@ class RunObserver
         private readonly CostCalculator $costs,
         private readonly TenantResolver $tenants,
         private readonly TraceContext $trace,
+        private readonly FxConverter $fx,
+        private readonly FailureReporter $failures,
     ) {}
 
     public function handleStepCompleted(StepCompleted $event): void
@@ -79,7 +83,7 @@ class RunObserver
             $this->accumulate($event->invocationId, $tokens, $provider, $event->model);
 
             $price = $this->pricing->priceFor($event->model, $provider);
-            $cost = $this->costs->cost($tokens, $price, $this->baseCurrency());
+            [$cost] = $this->fx->toBase($this->costs->cost($tokens, $price, $this->baseCurrency()));
 
             $this->recorder->record($this->event(
                 invocationId: $event->invocationId,
@@ -291,7 +295,7 @@ class RunObserver
 
     private function baseCurrency(): string
     {
-        return (string) $this->config->get('ai-finops.currency.base', 'USD');
+        return $this->fx->base();
     }
 
     /**
@@ -302,8 +306,9 @@ class RunObserver
     {
         try {
             $callback();
-        } catch (Throwable) {
-            // Intentionally ignored: see the class docblock.
+        } catch (Throwable $e) {
+            // Never rethrown (see the class docblock) — but no longer silent.
+            $this->failures->report('run_events', $e);
         }
     }
 }

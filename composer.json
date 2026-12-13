@@ -41,15 +41,18 @@
         "illuminate/support": "^12.0 || ^13.0"
     },
     "require-dev": {
-        "laravel/ai": "^0.11",
+        "laravel/ai": "^1.6",
         "laravel/pint": "^1.18",
         "mockery/mockery": "^1.6",
         "orchestra/testbench": "^10.0 || ^11.0",
         "padosoft/laravel-iam-contracts": "^1.4",
         "phpunit/phpunit": "^11.0 || ^12.0"
     },
+    "conflict": {
+        "laravel/ai": "<1.6"
+    },
     "suggest": {
-        "laravel/ai": "Meters real AI calls through the laravel/ai lifecycle. Run-level metering works on ^0.6.8 || ^0.7 || ^0.11; per-step cost, failed-run spend and tool timing need ^0.11, which is where those events were added.",
+        "laravel/ai": "Meters real AI calls through the laravel/ai lifecycle (^1.6 — older versions are declared in conflict: the 1.x Usage/Embeddings shapes are required).",
         "padosoft/laravel-iam-contracts": "Enables the delegated-budget guard: bind LedgerDelegationBudgetGuard so IAM token exchanges are refused when a delegation grant budget is exhausted (^1.4).",
         "yethee/tiktoken": "Exact token counting for OpenAI / OpenAI-compatible models (FinOps cost-estimation case c); a heuristic estimator is used when absent."
     },
@@ -70,7 +73,7 @@
             ]
         },
         "branch-alias": {
-            "dev-main": "1.x-dev"
+            "dev-main": "2.x-dev"
         }
     },
     "config": {

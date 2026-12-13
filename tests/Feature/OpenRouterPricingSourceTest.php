@@ -61,7 +61,9 @@ class OpenRouterPricingSourceTest extends TestCase
             ]]]),
         ]);
 
-        $all = $this->source($http)->all();
+        $source = $this->source($http);
+        $source->sync();
+        $all = $source->all();
         $this->assertSame('anthropic', $all['anthropic/claude-opus-4']['litellm_provider']);
     }
 

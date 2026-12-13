@@ -19,7 +19,7 @@ use Laravel\Ai\Prompts\AgentPrompt;
 use Laravel\Ai\Responses\AgentResponse;
 use Laravel\Ai\Responses\Data\FinishReason;
 use Laravel\Ai\Responses\Data\Meta;
-use Laravel\Ai\Responses\Data\Usage;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Padosoft\LaravelAiFinOps\Enums\CallStatus;
 use Padosoft\LaravelAiFinOps\Enums\RunEventKind;
 use Padosoft\LaravelAiFinOps\Enums\RunEventStatus;
@@ -55,7 +55,7 @@ class RunObserverTest extends TestCase
             text: 'hello',
             toolCalls: [],
             finishReason: FinishReason::Stop,
-            usage: new Usage(promptTokens: $prompt, completionTokens: $completion),
+            usage: new TextUsage(inputTokens: $prompt, outputTokens: $completion),
             meta: new Meta(provider: 'openai', model: 'gpt-4o-mini'),
         );
     }

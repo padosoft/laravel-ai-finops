@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelAiFinOps\Http\Controllers;
 
+use Illuminate\Contracts\Bus\Dispatcher;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Padosoft\LaravelAiFinOps\Jobs\SyncPricesJob;
 use Padosoft\LaravelAiFinOps\Models\PricingOverride;
-use Padosoft\LaravelAiFinOps\Pricing\PricingRegistry;
 use Padosoft\LaravelAiFinOps\Pricing\PricingSourceManager;
 
 class PricingController
@@ -44,19 +45,31 @@ class PricingController
         return response()->json(['data' => $models, 'count' => count($models)]);
     }
 
-    public function sync(PricingRegistry $registry): JsonResponse
+    /**
+     * 2.0: the download never runs inside this request — a SyncPricesJob is queued
+     * (202). With the `sync` queue driver it completes before the response, so the
+     * returned `synced_at` / `models` already reflect it; on a real queue they show
+     * the last known state and `pricing/sync/status` reports the result later.
+     */
+    public function sync(Dispatcher $bus, PricingSourceManager $sources): JsonResponse
     {
-        $count = $registry->sync();
-        $synced = $count > 0;
+        $bus->dispatch(new SyncPricesJob);
 
-        // Only persist the timestamp when the sync actually retrieved data.
-        $at = Cache::get(self::SYNC_AT_KEY);
-        if ($synced) {
-            $at = now()->toIso8601String();
-            Cache::forever(self::SYNC_AT_KEY, $at);
+        $latest = null;
+        $models = 0;
+        foreach ($sources->sources() as $source) {
+            $at = $source->syncedAt();
+            if ($at !== null && ($latest === null || $at > $latest)) {
+                $latest = $at;
+            }
+            $models += count($source->all());
         }
 
-        return response()->json(['synced' => $synced, 'models' => $count, 'synced_at' => $at]);
+        return response()->json([
+            'queued' => true,
+            'models' => $models,
+            'synced_at' => $latest?->format(\DateTimeInterface::ATOM) ?? Cache::get(self::SYNC_AT_KEY),
+        ], 202);
     }
 
     public function syncStatus(PricingSourceManager $sources): JsonResponse

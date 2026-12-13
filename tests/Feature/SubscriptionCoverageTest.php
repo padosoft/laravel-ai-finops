@@ -7,17 +7,19 @@ namespace Padosoft\LaravelAiFinOps\Tests\Feature;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Ai\Responses\AgentResponse;
 use Laravel\Ai\Responses\Data\Meta;
-use Laravel\Ai\Responses\Data\Usage;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Padosoft\LaravelAiFinOps\Contracts\UsageRecorder;
 use Padosoft\LaravelAiFinOps\Metering\MeteringListener;
 use Padosoft\LaravelAiFinOps\Models\SubscriptionWindow;
 use Padosoft\LaravelAiFinOps\Models\UsageRecord;
+use Padosoft\LaravelAiFinOps\Observability\FailureReporter;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\CostResolutionService;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\HeuristicTokenEstimator;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\NullActualCostResolver;
 use Padosoft\LaravelAiFinOps\Pricing\CostCalculator;
 use Padosoft\LaravelAiFinOps\Pricing\PricingRegistry;
 use Padosoft\LaravelAiFinOps\Pricing\PricingSourceManager;
+use Padosoft\LaravelAiFinOps\Support\FxConverter;
 use Padosoft\LaravelAiFinOps\Support\TenantResolver;
 use Padosoft\LaravelAiFinOps\Support\TraceContext;
 use Padosoft\LaravelAiFinOps\Tests\Support\ArrayPricingSource;
@@ -46,6 +48,8 @@ class SubscriptionCoverageTest extends TestCase
             new CostResolutionService(new NullActualCostResolver, $registry, new CostCalculator, new HeuristicTokenEstimator, $this->app['config']),
             $this->app->make(TenantResolver::class),
             $this->app->make(TraceContext::class),
+            $this->app->make(FxConverter::class),
+            $this->app->make(FailureReporter::class),
         );
     }
 
@@ -54,7 +58,7 @@ class SubscriptionCoverageTest extends TestCase
         $this->listener()->recordAgentResponse($trace, new AgentResponse(
             $trace,
             'answer',
-            new Usage(promptTokens: 1000, completionTokens: 500),
+            new TextUsage(inputTokens: 1000, outputTokens: 500),
             new Meta(provider: 'anthropic', model: 'claude-opus-4'),
         ));
     }

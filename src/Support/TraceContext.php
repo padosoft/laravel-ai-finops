@@ -24,6 +24,11 @@ class TraceContext
 
     private ?string $delegationGrantId = null;
 
+    private string|int|null $userId = null;
+
+    /** Who pays the provider for this call: 'platform' (your key) or 'tenant' (the customer's own key). */
+    private ?string $keySource = null;
+
     public function set(
         ?string $traceId = null,
         ?string $agentStep = null,
@@ -31,6 +36,8 @@ class TraceContext
         ?string $purposeTag = null,
         string|int|null $tenantId = null,
         ?string $delegationGrantId = null,
+        string|int|null $userId = null,
+        ?string $keySource = null,
     ): void {
         $this->traceId = $traceId ?? $this->traceId;
         $this->agentStep = $agentStep ?? $this->agentStep;
@@ -38,6 +45,8 @@ class TraceContext
         $this->purposeTag = $purposeTag ?? $this->purposeTag;
         $this->tenantId = $tenantId ?? $this->tenantId;
         $this->delegationGrantId = $delegationGrantId ?? $this->delegationGrantId;
+        $this->userId = $userId ?? $this->userId;
+        $this->keySource = $keySource ?? $this->keySource;
     }
 
     public function clear(): void
@@ -45,6 +54,8 @@ class TraceContext
         $this->traceId = $this->agentStep = $this->costCenter = $this->purposeTag = null;
         $this->tenantId = null;
         $this->delegationGrantId = null;
+        $this->userId = null;
+        $this->keySource = null;
     }
 
     /**
@@ -57,7 +68,7 @@ class TraceContext
      */
     public function within(array $context, callable $callback): mixed
     {
-        $previous = [$this->traceId, $this->agentStep, $this->costCenter, $this->purposeTag, $this->tenantId, $this->delegationGrantId];
+        $previous = [$this->traceId, $this->agentStep, $this->costCenter, $this->purposeTag, $this->tenantId, $this->delegationGrantId, $this->userId, $this->keySource];
 
         $this->set(
             traceId: $context['trace_id'] ?? null,
@@ -66,12 +77,14 @@ class TraceContext
             purposeTag: $context['purpose_tag'] ?? null,
             tenantId: $context['tenant_id'] ?? null,
             delegationGrantId: $context['delegation_grant_id'] ?? null,
+            userId: $context['user_id'] ?? null,
+            keySource: $context['key_source'] ?? null,
         );
 
         try {
             return $callback();
         } finally {
-            [$this->traceId, $this->agentStep, $this->costCenter, $this->purposeTag, $this->tenantId, $this->delegationGrantId] = $previous;
+            [$this->traceId, $this->agentStep, $this->costCenter, $this->purposeTag, $this->tenantId, $this->delegationGrantId, $this->userId, $this->keySource] = $previous;
         }
     }
 
@@ -103,5 +116,15 @@ class TraceContext
     public function delegationGrantId(): ?string
     {
         return $this->delegationGrantId;
+    }
+
+    public function userId(): string|int|null
+    {
+        return $this->userId;
+    }
+
+    public function keySource(): ?string
+    {
+        return $this->keySource;
     }
 }

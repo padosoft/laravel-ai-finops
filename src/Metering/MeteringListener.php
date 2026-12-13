@@ -8,6 +8,7 @@ use Illuminate\Contracts\Config\Repository as Config;
 use Laravel\Ai\Events\AgentPrompted;
 use Laravel\Ai\Events\EmbeddingsGenerated;
 use Laravel\Ai\Responses\AgentResponse;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Laravel\Ai\Responses\Data\Usage;
 use Laravel\Ai\Responses\EmbeddingsResponse;
 use Laravel\Ai\Responses\StreamedAgentResponse;
@@ -19,11 +20,14 @@ use Padosoft\LaravelAiFinOps\Enums\CallStatus;
 use Padosoft\LaravelAiFinOps\Enums\CostMethod;
 use Padosoft\LaravelAiFinOps\Enums\Modality;
 use Padosoft\LaravelAiFinOps\Models\SubscriptionWindow;
+use Padosoft\LaravelAiFinOps\Observability\FailureReporter;
 use Padosoft\LaravelAiFinOps\Pricing\Cost\CostResolutionService;
 use Padosoft\LaravelAiFinOps\Pricing\ModelPrice;
 use Padosoft\LaravelAiFinOps\Pricing\PricingRegistry;
+use Padosoft\LaravelAiFinOps\Support\FxConverter;
 use Padosoft\LaravelAiFinOps\Support\TenantResolver;
 use Padosoft\LaravelAiFinOps\Support\TraceContext;
+use Throwable;
 
 /**
  * The single metering hook on the laravel/ai lifecycle. Listens to completion
@@ -40,17 +44,31 @@ class MeteringListener
         private readonly CostResolutionService $costs,
         private readonly TenantResolver $tenants,
         private readonly TraceContext $trace,
+        private readonly FxConverter $fx,
+        private readonly FailureReporter $failures,
     ) {}
 
-    /** Handles AgentPrompted and (via inheritance) AgentStreamed. */
+    /**
+     * Handles AgentPrompted and (via inheritance) AgentStreamed. Never throws: this
+     * runs inside the AI call, and a metering error must not become the user's
+     * error. Failures are logged, counted and dispatched as MeteringFailed.
+     */
     public function handleAgentPrompted(AgentPrompted $event): void
     {
-        $this->recordAgentResponse($event->invocationId, $event->response, $event->prompt);
+        try {
+            $this->recordAgentResponse($event->invocationId, $event->response, $event->prompt);
+        } catch (Throwable $e) {
+            $this->failures->report('metering', $e, ['invocation_id' => $event->invocationId, 'event' => $event::class]);
+        }
     }
 
     public function handleEmbeddingsGenerated(EmbeddingsGenerated $event): void
     {
-        $this->recordEmbeddings($event->invocationId, $event->response, $event->model);
+        try {
+            $this->recordEmbeddings($event->invocationId, $event->response, $event->model);
+        } catch (Throwable $e) {
+            $this->failures->report('metering', $e, ['invocation_id' => $event->invocationId, 'event' => $event::class]);
+        }
     }
 
     public function recordAgentResponse(string $invocationId, AgentResponse|StreamedAgentResponse $response, mixed $prompt = null): void
@@ -83,7 +101,7 @@ class MeteringListener
         string $provider,
         string $model,
         TokenUsage $tokens,
-        \Throwable $exception,
+        Throwable $exception,
         int $completedSteps,
     ): void {
         $envelope = $this->baseEnvelope(
@@ -111,7 +129,7 @@ class MeteringListener
             provider: $response->meta->provider ?? 'unknown',
             model: $response->meta->model ?? $fallbackModel,
             modality: Modality::Embedding,
-            tokens: new TokenUsage(input: $response->tokens),
+            tokens: $this->tokensFromUsage($response->usage),
         );
 
         $this->recorder->record($envelope);
@@ -141,13 +159,19 @@ class MeteringListener
         return null;
     }
 
+    /**
+     * Map laravel/ai ^1.6 usage onto our TokenUsage. `inputTokens` already includes
+     * cache reads/writes and `outputTokens` already includes reasoning, which is
+     * exactly the CostCalculator contract (cached ⊂ input). Cache and reasoning
+     * counts only exist on TextUsage and are nullable ("not reported").
+     */
     public function tokensFromUsage(Usage $usage): TokenUsage
     {
         return new TokenUsage(
-            input: $usage->promptTokens,
-            output: $usage->completionTokens,
-            cached: $usage->cacheReadInputTokens,
-            reasoning: $usage->reasoningTokens,
+            input: $usage->inputTokens,
+            output: $usage->outputTokens,
+            cached: $usage instanceof TextUsage ? (int) ($usage->cacheReadInputTokens ?? 0) : 0,
+            reasoning: $usage instanceof TextUsage ? (int) ($usage->reasoningTokens ?? 0) : 0,
         );
     }
 
@@ -161,8 +185,9 @@ class MeteringListener
         ?string $completionText = null,
         array $callMetadata = [],
     ): AiCallEnvelope {
-        $currency = (string) $this->config->get('ai-finops.currency.base', 'USD');
+        $currency = $this->fx->base();
         $tenantId = $this->trace->tenantId() ?? $this->tenants->resolve();
+        $userId = $this->trace->userId() ?? $this->tenants->resolveUser();
 
         // Draft envelope so the actual-cost resolver can route by provider AND read
         // call metadata (e.g. fal's inference_time / image count for unit pricing).
@@ -174,7 +199,14 @@ class MeteringListener
         $price = $this->pricing->priceFor($model, $provider);
         $metadata = array_merge($callMetadata, $this->provenance($price));
 
-        $cost = $resolution->cost;
+        // 2.0: express the cost in the base currency when the rate is known
+        // (`currency.rates` / fx_provider). Without one it stays in the price's own
+        // currency — a manual EUR price needs no conversion at all.
+        [$cost, $fxRate] = $this->fx->toBase($resolution->cost);
+        if ($fxRate !== null) {
+            $metadata['fx_rate'] = $fxRate;
+            $metadata['original_currency'] = $resolution->cost->currency;
+        }
         $method = $resolution->method;
         $status = CallStatus::Recorded;
         $billedCost = $resolution->billedCost;
@@ -206,6 +238,7 @@ class MeteringListener
             agentStep: $this->trace->agentStep(),
             purposeTag: $this->trace->purposeTag(),
             tenantId: $tenantId,
+            userId: $userId,
             costCenter: $this->trace->costCenter(),
             metadata: $metadata,
             costMethod: $method,
@@ -216,6 +249,7 @@ class MeteringListener
             // Keep laravel/ai's own id even when an ambient trace overrides trace_id
             // above: it is the join key to the run events table.
             invocationId: $traceId,
+            keySource: $this->trace->keySource(),
         );
     }
 
@@ -250,7 +284,7 @@ class MeteringListener
                 $model,
                 now(),
             );
-        } catch (\Throwable) {
+        } catch (Throwable) {
             return null; // table not migrated yet / DB unavailable — never break metering
         }
     }

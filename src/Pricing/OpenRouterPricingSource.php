@@ -4,81 +4,52 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelAiFinOps\Pricing;
 
-use Carbon\CarbonImmutable;
-use Illuminate\Contracts\Cache\Repository as Cache;
-use Illuminate\Contracts\Config\Repository as Config;
-use Illuminate\Http\Client\Factory as Http;
-use Padosoft\LaravelAiFinOps\Contracts\PricingSource;
-
 /**
  * Pricing fed by the OpenRouter live models API (https://openrouter.ai/api/v1/models).
  * OpenRouter passes provider list prices through WITHOUT an inference markup, so the
  * per-token figures map directly. Responses are normalized into the LiteLLM-style
  * attribute map so ModelPrice::fromLiteLLM keeps working. The public list needs no
  * key; a configured key (never serialized) only raises limits / unlocks endpoints.
- * Network failures degrade gracefully to whatever is cached.
+ * Read-only on the request path: only `sync()` downloads (see CachedFeedPricingSource).
  */
-class OpenRouterPricingSource implements PricingSource
+class OpenRouterPricingSource extends CachedFeedPricingSource
 {
-    private const CACHE_KEY = 'ai-finops:pricing:openrouter';
-
-    private const SYNCED_AT_KEY = self::CACHE_KEY.':synced_at';
-
-    public function __construct(
-        private readonly Http $http,
-        private readonly Cache $cache,
-        private readonly Config $config,
-    ) {}
-
-    public function all(): array
+    public function name(): string
     {
-        if (! $this->enabled()) {
-            return [];
-        }
-
-        $cached = $this->cache->get(self::CACHE_KEY);
-
-        if (is_array($cached)) {
-            return $cached;
-        }
-
-        $this->sync();
-
-        $cached = $this->cache->get(self::CACHE_KEY);
-
-        return is_array($cached) ? $cached : [];
+        return 'openrouter';
     }
 
-    public function sync(): int
+    protected function cacheKey(): string
     {
-        if (! $this->enabled()) {
-            return 0;
-        }
+        return 'ai-finops:pricing:openrouter';
+    }
 
+    protected function fetch(): ?array
+    {
         $url = (string) $this->config->get(
             'ai-finops.pricing.openrouter.url',
             'https://openrouter.ai/api/v1/models'
         );
 
         try {
-            $request = $this->http->acceptJson();
+            $request = $this->http->acceptJson()->timeout(60);
             $key = $this->config->get('ai-finops.pricing.openrouter.key');
             if (is_string($key) && $key !== '') {
                 $request = $request->withToken($key);
             }
             $response = $request->get($url);
         } catch (\Throwable) {
-            return 0;
+            return null;
         }
 
         if (! $response->successful()) {
-            return 0;
+            return null;
         }
 
         $rows = $response->json('data');
 
         if (! is_array($rows)) {
-            return 0;
+            return null;
         }
 
         $map = [];
@@ -89,22 +60,7 @@ class OpenRouterPricingSource implements PricingSource
             $map[$model['id']] = $this->normalize($model);
         }
 
-        $this->cache->forever(self::CACHE_KEY, $map);
-        $this->cache->forever(self::SYNCED_AT_KEY, now()->toIso8601String());
-
-        return count($map);
-    }
-
-    public function name(): string
-    {
-        return 'openrouter';
-    }
-
-    public function syncedAt(): ?\DateTimeInterface
-    {
-        $at = $this->cache->get(self::SYNCED_AT_KEY);
-
-        return is_string($at) ? CarbonImmutable::parse($at) : null;
+        return $map;
     }
 
     /**
@@ -145,7 +101,7 @@ class OpenRouterPricingSource implements PricingSource
         return $prefix !== '' ? $prefix : null;
     }
 
-    private function enabled(): bool
+    protected function enabled(): bool
     {
         if (! (bool) $this->config->get('ai-finops.pricing.openrouter.enabled', false)) {
             return false;
