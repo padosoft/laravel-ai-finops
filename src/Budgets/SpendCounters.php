@@ -69,6 +69,21 @@ class SpendCounters
         }
     }
 
+    /**
+     * Drop the current-period counter of a budget so the next read or increment
+     * reseeds it from the ledger. Called when a budget is (re)enabled or its scope
+     * or period changes: while a budget is disabled nothing increments its counter,
+     * so the stored amount would otherwise lag behind the ledger.
+     */
+    public function forget(Budget $budget, ?DateTimeInterface $now = null): void
+    {
+        if (! $this->enabled() || $budget->period() === BudgetPeriod::Rolling) {
+            return;
+        }
+
+        $this->table()->where($this->key($budget, $now ?? now()))->delete();
+    }
+
     /** Spend of a budget in its current period. */
     public function spend(Budget $budget, ?DateTimeInterface $now = null): float
     {

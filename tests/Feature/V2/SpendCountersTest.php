@@ -98,6 +98,23 @@ class SpendCountersTest extends TestCase
         $this->assertEqualsWithDelta(2.0, (float) $this->counters()->value('amount'), 1e-9);
     }
 
+    public function test_a_reenabled_budget_reseeds_its_counter_from_the_ledger(): void
+    {
+        $budget = $this->budget();
+        $this->meter(2.0);
+        $this->assertEqualsWithDelta(2.0, $budget->spend(), 1e-9);
+
+        $budget->update(['enabled' => false]);
+        $this->meter(20.0); // no enabled budget covers acme: the counter is not touched
+        $this->assertEqualsWithDelta(2.0, (float) $this->counters()->value('amount'), 1e-9);
+
+        $budget->update(['enabled' => true]);
+
+        $this->assertEqualsWithDelta(22.0, $budget->fresh()->spend(), 1e-9);
+        $this->meter(1.0);
+        $this->assertEqualsWithDelta(23.0, $budget->fresh()->spend(), 1e-9);
+    }
+
     public function test_ledger_mode_and_rolling_windows_read_the_ledger(): void
     {
         $rolling = $this->budget(['period' => 'rolling', 'rolling_days' => 7]);

@@ -41,6 +41,17 @@ class Budget extends Model
         'enabled' => 'bool',
     ];
 
+    protected static function booted(): void
+    {
+        // A counter is only kept current while some enabled budget covers its scope.
+        // On (re)activation or a scope/period change, reseed it from the ledger.
+        static::saved(function (self $budget): void {
+            if ($budget->enabled && ($budget->wasRecentlyCreated || $budget->wasChanged(['enabled', 'scope_type', 'scope_id', 'period', 'rolling_days']))) {
+                app(SpendCounters::class)->forget($budget);
+            }
+        });
+    }
+
     public function getTable(): string
     {
         return config('ai-finops.storage.table_prefix', 'ai_finops_').'budgets';

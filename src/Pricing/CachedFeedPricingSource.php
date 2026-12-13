@@ -21,8 +21,10 @@ use Padosoft\LaravelAiFinOps\Contracts\IndexedPricingSource;
  *    non-tenant-prefixed store there), so every tenant reads the same copy.
  *  - **Last known price wins on failure.** A failed sync leaves the previous data in
  *    place (cached forever until the next good sync).
- *  - **Per-model keys.** `sync()` also writes one small key per model, so pricing a
- *    call reads a few hundred bytes instead of unserializing the whole catalog.
+ *  - **Per-model keys.** `sync()` also writes one small key per model, namespaced by
+ *    a feed generation, so pricing a call reads a few hundred bytes instead of
+ *    unserializing the whole catalog, and a model dropped from the feed stops
+ *    resolving at the next good sync (the old generation's keys are deleted).
  *  - **Short per-process memo** (`pricing.memo_ttl` seconds), so long-lived workers
  *    pick up a new sync without a restart.
  */
@@ -83,8 +85,10 @@ abstract class CachedFeedPricingSource implements IndexedPricingSource
             return $this->models[$model][0];
         }
 
-        if ($this->cache->get($this->cacheKey().':indexed') === true) {
-            $attr = $this->cache->get($this->modelKey($model));
+        $generation = $this->cache->get($this->cacheKey().':generation');
+
+        if (is_string($generation) && $generation !== '') {
+            $attr = $this->cache->get($this->modelKey($model, $generation));
         } else {
             // Cache written by 1.x (catalog only): read it once, until the next sync.
             $attr = $this->all()[$model] ?? null;
@@ -112,19 +116,32 @@ abstract class CachedFeedPricingSource implements IndexedPricingSource
             return 0; // keep the last known prices
         }
 
-        $this->cache->forever($this->cacheKey(), $data);
+        // Per-model keys are namespaced by a feed generation: a model the new feed no
+        // longer lists simply has no key in the new generation, so it can never be
+        // resolved again. The previous generation's keys are deleted afterwards.
+        $previous = $this->cache->get($this->cacheKey().':generation');
+        $previousModels = is_array($old = $this->cache->get($this->cacheKey())) ? array_keys($old) : [];
+        $generation = bin2hex(random_bytes(6));
 
         foreach (array_chunk($data, 500, true) as $chunk) {
             $keyed = [];
             foreach ($chunk as $model => $attr) {
                 if (is_array($attr)) {
-                    $keyed[$this->modelKey((string) $model)] = $attr;
+                    $keyed[$this->modelKey((string) $model, $generation)] = $attr;
                 }
             }
             $this->cache->putMany($keyed);
         }
 
-        $this->cache->forever($this->cacheKey().':indexed', true);
+        // Publish the catalog and the generation only once every key is written.
+        $this->cache->forever($this->cacheKey(), $data);
+        $this->cache->forever($this->cacheKey().':generation', $generation);
+
+        if (is_string($previous) && $previous !== '') {
+            foreach ($previousModels as $model) {
+                $this->cache->forget($this->modelKey((string) $model, $previous));
+            }
+        }
         $this->cache->forever($this->cacheKey().':synced_at', now()->toIso8601String());
 
         $this->catalog = null;
@@ -140,9 +157,9 @@ abstract class CachedFeedPricingSource implements IndexedPricingSource
         return is_string($at) ? CarbonImmutable::parse($at) : null;
     }
 
-    private function modelKey(string $model): string
+    private function modelKey(string $model, string $generation): string
     {
-        return $this->cacheKey().':model:'.sha1($model);
+        return $this->cacheKey().':model:'.$generation.':'.sha1($model);
     }
 
     private function expired(int $at): bool

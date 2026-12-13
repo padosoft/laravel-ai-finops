@@ -73,7 +73,7 @@ class PricingCacheTest extends TestCase
         $this->artisan('ai-finops:sync-prices')->assertSuccessful();
 
         $this->assertIsArray(Cache::store('ai-pricing')->get('ai-finops:pricing:litellm'));
-        $this->assertTrue(Cache::store('ai-pricing')->get('ai-finops:pricing:litellm:indexed'));
+        $this->assertIsString(Cache::store('ai-pricing')->get('ai-finops:pricing:litellm:generation'));
         $this->assertNull(Cache::store()->get('ai-finops:pricing:litellm'), 'nothing lands in the default (tenant) store');
 
         $this->assertSame(0.000001, $this->app->make(LiteLLMPricingSource::class)->find('gpt-5.1')['input_cost_per_token']);
@@ -92,6 +92,32 @@ class PricingCacheTest extends TestCase
 
         $this->assertNotNull($source->find('gpt-5.1'));
         $this->assertNotNull($source->syncedAt());
+    }
+
+    public function test_a_model_dropped_by_the_feed_stops_resolving_and_its_old_key_is_deleted(): void
+    {
+        $this->http()->fake(['*' => $this->http()->sequence()
+            ->push([
+                'gpt-5.1' => ['input_cost_per_token' => 0.000001, 'output_cost_per_token' => 0.000002],
+                'retired-model' => ['input_cost_per_token' => 0.5, 'output_cost_per_token' => 0.5],
+            ])
+            ->push(['gpt-5.1' => ['input_cost_per_token' => 0.000001, 'output_cost_per_token' => 0.000002]])]);
+
+        $store = Cache::store('ai-pricing');
+        $source = $this->app->make(LiteLLMPricingSource::class);
+
+        $source->sync();
+        $oldKey = 'ai-finops:pricing:litellm:model:'.$store->get('ai-finops:pricing:litellm:generation').':'.sha1('retired-model');
+        $this->assertNotNull($store->get($oldKey));
+
+        $source->sync();
+
+        // A fresh process (memo empty) must not find the retired price any more.
+        $this->app->forgetInstance(LiteLLMPricingSource::class);
+        $fresh = $this->app->make(LiteLLMPricingSource::class);
+        $this->assertNull($fresh->find('retired-model'));
+        $this->assertNotNull($fresh->find('gpt-5.1'));
+        $this->assertNull($store->get($oldKey), 'the previous generation key is cleaned up');
     }
 
     public function test_manual_prices_are_the_fallback_while_the_feed_cache_is_empty(): void
