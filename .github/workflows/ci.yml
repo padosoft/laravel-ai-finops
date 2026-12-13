@@ -62,7 +62,7 @@ jobs:
         run: composer update --prefer-dist --no-progress --no-interaction --with-all-dependencies
 
       - name: Installed versions
-        run: composer show laravel/ai laravel/framework orchestra/testbench | grep -E '^(name|versions)'
+        run: composer show --direct | grep -E 'laravel/ai|orchestra/testbench|phpunit/phpunit' ; composer show laravel/framework | grep -E '^versions'
 
       - name: Run PHPUnit (Unit, Feature, E2E)
         run: vendor/bin/phpunit --testsuite Unit,Feature,E2E
