@@ -21,6 +21,7 @@ use Laravel\Ai\Events\GeneratingEmbeddings;
 use Laravel\Ai\Events\PromptingAgent;
 use Laravel\Ai\Events\StepCompleted;
 use Laravel\Ai\Events\StepFailed;
+use Laravel\Ai\Events\StreamingAgent;
 use Laravel\Ai\Events\ToolFailed;
 use Laravel\Ai\Events\ToolInvoked;
 use Padosoft\Iam\Contracts\Delegation\DelegationBudgetGuard;
@@ -259,6 +260,34 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
     }
 
     /**
+     * laravel/ai events that other events extend. Laravel's dispatcher delivers an
+     * event only to listeners of its exact class or of an interface it implements,
+     * never to listeners of a parent class: a hook on the parent must be registered
+     * on every subclass too.
+     *
+     * @var array<class-string, list<class-string>>
+     */
+    private const EVENT_SUBCLASSES = [
+        PromptingAgent::class => [StreamingAgent::class],
+        AgentPrompted::class => [AgentStreamed::class],
+    ];
+
+    /**
+     * The event plus the subclasses laravel/ai dispatches instead of it (only the
+     * ones that exist in the installed version).
+     *
+     * @param  class-string  $event
+     * @return list<class-string>
+     */
+    public static function eventFamily(string $event): array
+    {
+        return array_values(array_filter(
+            [$event, ...(self::EVENT_SUBCLASSES[$event] ?? [])],
+            static fn (string $class): bool => class_exists($class),
+        ));
+    }
+
+    /**
      * Register a laravel/ai listener that can never break the AI call: resolving
      * the handler or running it may fail, the failure is reported and swallowed.
      *
@@ -317,8 +346,9 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
 
         $events = $this->app['events'];
 
-        $this->safeListen($events, AgentPrompted::class, MeteringListener::class, 'handleAgentPrompted', 'metering');
-        $this->safeListen($events, AgentStreamed::class, MeteringListener::class, 'handleAgentPrompted', 'metering');
+        foreach (self::eventFamily(AgentPrompted::class) as $event) {
+            $this->safeListen($events, $event, MeteringListener::class, 'handleAgentPrompted', 'metering');
+        }
         $this->safeListen($events, EmbeddingsGenerated::class, MeteringListener::class, 'handleEmbeddingsGenerated', 'metering');
 
         $this->bootRunObserver($events);
@@ -349,7 +379,10 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
 
         // Releases the in-flight accumulator: a run that succeeded was already
         // billed as a whole by the metering listener.
-        $this->safeListen($events, AgentPrompted::class, RunObserver::class, 'handleAgentPrompted', 'run_events');
+        // Streamed runs end with AgentStreamed: without it their accumulator was never released.
+        foreach (self::eventFamily(AgentPrompted::class) as $event) {
+            $this->safeListen($events, $event, RunObserver::class, 'handleAgentPrompted', 'run_events');
+        }
     }
 
     /**
@@ -371,10 +404,15 @@ class LaravelAiFinOpsServiceProvider extends ServiceProvider
 
         // A deliberate block (BudgetExceededException) must reach the caller; any
         // other error — even resolving the listener — fails open and is reported.
-        foreach ([
-            PromptingAgent::class => 'handlePromptingAgent',
-            GeneratingEmbeddings::class => 'handleGeneratingEmbeddings',
-        ] as $event => $method) {
+        // StreamingAgent (a subclass of PromptingAgent) is listened to explicitly:
+        // without it streamed calls were never checked before reaching the provider.
+        $hooks = [];
+        foreach (self::eventFamily(PromptingAgent::class) as $event) {
+            $hooks[$event] = 'handlePromptingAgent';
+        }
+        $hooks[GeneratingEmbeddings::class] = 'handleGeneratingEmbeddings';
+
+        foreach ($hooks as $event => $method) {
             $events->listen($event, function (object $payload) use ($method): void {
                 try {
                     $this->app->make(EnforcementListener::class)->{$method}($payload);
