@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelAiFinOps\Tests\Feature\V2;
 
+use Composer\InstalledVersions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
@@ -36,8 +37,9 @@ class LaravelAiCompatibilityTest extends TestCase
     {
         $composer = json_decode((string) file_get_contents(__DIR__.'/../../../composer.json'), true);
 
-        $this->assertSame('^1.6', $composer['require-dev']['laravel/ai']);
+        // require-dev is re-pinned by the CI matrix (1.6.* / ^1.6); the conflict is the contract.
         $this->assertSame('<1.6', $composer['conflict']['laravel/ai']);
+        $this->assertTrue(version_compare(ltrim((string) InstalledVersions::getVersion('laravel/ai'), 'v'), '1.6.0', '>='));
     }
 
     public function test_text_usage_maps_input_output_cache_and_reasoning(): void
